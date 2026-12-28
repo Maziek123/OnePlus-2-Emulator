@@ -9,6 +9,7 @@
 #include "gic.h"
 #include "timer.h"
 #include "loader.h"
+#include "sdhci.h"
 
 static cpu_t g_cpu;
 static int   g_halted = 0;
@@ -704,6 +705,7 @@ static void print_summary(const char *dir)
     }
     fprintf(stderr, "\nmost frequent unmapped MMIO pages:\n");
     mem_mmio_freq_report(stderr);
+    sdhc_stats(stderr);
     mem_dump_debug_files(dir);
     fprintf(stderr, "=======================================\n");
 }
@@ -736,6 +738,7 @@ int main(int argc, char **argv)
     const char *cmdline = NULL;
     const char *log_path = NULL;
     const char *dir = ".";
+    const char *emmc_img = "emmc.img";
     uint64_t max_insns = 500000000ULL;
     int selftest_mode = 0, load_only = 0, trace_mmu = 0;
 
@@ -756,6 +759,8 @@ int main(int argc, char **argv)
             log_path = argv[++i];
         else if (!strcmp(argv[i], "--dir") && i + 1 < argc)
             dir = argv[++i];
+        else if (!strcmp(argv[i], "--emmc-img") && i + 1 < argc)
+            emmc_img = argv[++i];
         else if (!strcmp(argv[i], "--selftest"))
             selftest_mode = 1;
         else if (!strcmp(argv[i], "--load-only"))
@@ -775,13 +780,17 @@ int main(int argc, char **argv)
     if (!boot_img) {
         fprintf(stderr, "usage: %s --boot-img PATH [--cmdline STR] "
                 "[--max-insns N] [--ticks-per-insn N] [--selftest] "
-                "[--load-only] [--log FILE]\n", argv[0]);
+                "[--load-only] [--log FILE] [--emmc-img PATH]\n", argv[0]);
         return 2;
     }
 
     mem_init();
     gic_init();
     timer_init();
+    if (sdhc_init(emmc_img) != 0) {
+        fprintf(stderr, "sdhc_init failed\n");
+        return 1;
+    }
 
     if (log_path) {
         g_logfile = fopen(log_path, "wb");

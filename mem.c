@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "mem.h"
 #include "gic.h"
+#include "sdhci.h"
 
 static uint8_t **g_pages;       /* [MEM_NPAGES] -> host 4KB page or NULL */
 
@@ -187,6 +188,8 @@ uint64_t mem_read(uint64_t pa, int size)
         /* PS_HOLD: reads return 0; writes are handled in mem_write */
         return 0;
     }
+    if (pa >= SDHC_BASE && pa < SDHC_BASE + SDHC_SIZE)
+        return sdhc_read(pa - SDHC_BASE, size);
     if (is_mmio(pa))
         return mmio_unmapped_read(pa, size, g_current_pc);
 
@@ -219,6 +222,10 @@ void mem_write(uint64_t pa, int size, uint64_t val)
                 (unsigned long long)g_current_pc, (unsigned long long)val);
         extern void op2emu_halt(const char *why);
         op2emu_halt("PS_HOLD power/reset write");
+        return;
+    }
+    if (pa >= SDHC_BASE && pa < SDHC_BASE + SDHC_SIZE) {
+        sdhc_write(pa - SDHC_BASE, size, val);
         return;
     }
     if (is_mmio(pa)) {

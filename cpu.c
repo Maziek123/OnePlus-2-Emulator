@@ -1524,11 +1524,22 @@ static void execute(cpu_t *c, uint32_t insn, uint64_t pc)
     /* LD4.16b {v0-v3}, [x2] = 0x4c400040; ST4 = 0x4c000040.
      * Bits 11:10 select 1/2/4/8-byte elements; Q selects 8/16 bytes
      * per vector.  Bit 23 selects post-index; Rm=31 denotes the implicit
-     * immediate equal to the total byte count. */
+     * immediate equal to the total byte count.
+     * Opcode[15:12]: 0000/0100/1000 = 4/3/2 structures (interleaved);
+     * 0010/0110/1010/0111 = ST1/LD1 with 4/3/2/1 registers (each
+     * register stored contiguously). */
     if ((insn & 0x3f000000U) == 0x0c000000U) {
         int op = (insn >> 12) & 0xf;
-        int nreg = (op == 0) ? 4 : (op == 4) ? 3 : (op == 7) ? 1 :
-                   (op == 8) ? 2 : 0;
+        int single = 0;
+        int nreg;
+        if (op == 0) nreg = 4;
+        else if (op == 4) nreg = 3;
+        else if (op == 8) nreg = 2;
+        else if (op == 2) { nreg = 4; single = 1; }
+        else if (op == 6) { nreg = 3; single = 1; }
+        else if (op == 10) { nreg = 2; single = 1; }
+        else if (op == 7 || op == 14) { nreg = 1; single = 1; }
+        else nreg = 0;
         if (nreg) {
             int load = (insn >> 22) & 1;
             int q = (insn >> 30) & 1;
@@ -1552,8 +1563,11 @@ static void execute(cpu_t *c, uint32_t insn, uint64_t pc)
             if (load) {
                 for (int elem = 0; elem < elem_count; elem++) {
                     for (int j = 0; j < nreg; j++) {
-                        uint64_t v = cpu_ld_va(c,
-                            base + (elem * nreg + j) * elem_bytes,
+                        uint64_t off = single ?
+                            (uint64_t)j * vec_bytes +
+                                (uint64_t)elem * elem_bytes :
+                            (uint64_t)(elem * nreg + j) * elem_bytes;
+                        uint64_t v = cpu_ld_va(c, base + off,
                             elem_bytes, &fault);
                         if (fault) return;
                         int bit = elem * elem_bytes * 8;
@@ -1573,8 +1587,11 @@ static void execute(cpu_t *c, uint32_t insn, uint64_t pc)
                         int bit = elem * elem_bytes * 8;
                         uint64_t v = (c->v[reg][bit >> 6] >>
                                       (bit & 63)) & elem_mask;
-                        cpu_st_va(c, base + (elem * nreg + j) * elem_bytes,
-                                  elem_bytes, v, &fault);
+                        uint64_t off = single ?
+                            (uint64_t)j * vec_bytes +
+                                (uint64_t)elem * elem_bytes :
+                            (uint64_t)(elem * nreg + j) * elem_bytes;
+                        cpu_st_va(c, base + off, elem_bytes, v, &fault);
                         if (fault) return;
                     }
                 }
@@ -1616,6 +1633,17 @@ static void execute(cpu_t *c, uint32_t insn, uint64_t pc)
             c->v[rd][1] = 0;
             return;
         }
+    }
+
+    /* ---------- ASIMD ADDP (scalar pairwise) ---------- */
+    /* addp d0, v0.2d = 0x5ef1b800.  Dd = Vn.d[0] + Vn.d[1] mod 2^64;
+     * the only integer scalar pairwise form. */
+    if ((insn & 0xFFFFFC00U) == 0x5EF1B800U) {
+        int rn = (insn >> 5) & 0x1f;
+        int rd = insn & 0x1f;
+        c->v[rd][0] = c->v[rn][0] + c->v[rn][1];
+        c->v[rd][1] = 0;
+        return;
     }
 
     /* ---------- ASIMD CNT (population count per byte) ---------- */
@@ -1701,6 +1729,63 @@ static void execute(cpu_t *c, uint32_t insn, uint64_t pc)
                 sum += (uint32_t)((c->v[rn][i >> 3] >> ((i & 7) * 8)) & 0xff);
             c->v[rd][0] = sum;
             c->v[rd][1] = 0;
+            return;
+        }
+    }
+
+    /* ---------- ASIMD pairwise long (ADDLP/ADALP) ---------- */
+    /* uadalp v0.2d, v4.4s = 0x6ea06880; sadalp = 0x4ea06880;
+     * uaddlp v0.2d, v4.4s = 0x6ea02880; uadalp v0.4s, v4.8h =
+     * 0x6e606880; uadalp v0.8h, v4.16b = 0x6e206880.
+     * Adjacent pairs of Vn elements are widened to double width and
+     * (for ADALP) accumulated into Vd; ADDLP overwrites.  U selects
+     * unsigned, opcode[15:12] 0010=ADDLP / 0110=ADALP. */
+    if ((insn & 0x9F3F0C00U) == 0x0E200800U) {
+        int opc = (insn >> 12) & 0xf;
+        if (opc == 0x2 || opc == 0x6) {
+            int accum = (opc == 0x6);
+            int uns = (insn >> 29) & 1;
+            int size = (insn >> 22) & 3;
+            int src_bytes = 1 << size;
+            int src_bits = src_bytes * 8;
+            int q = (insn >> 30) & 1;
+            int src_count = ((q ? 16 : 8) >> size);
+            int pairs = src_count / 2;
+            int dst_bytes = src_bytes * 2;
+            uint64_t src_mask = src_bytes == 8 ? ~0ULL :
+                                ((1ULL << src_bits) - 1);
+            uint64_t dst_mask = dst_bytes == 8 ? ~0ULL :
+                                ((1ULL << (dst_bytes * 8)) - 1);
+            int64_t src_sign = 1LL << (src_bits - 1);
+            int rn = (insn >> 5) & 0x1f;
+            int rd = insn & 0x1f;
+            for (int i = 0; i < pairs; i++) {
+                uint64_t sum = 0;
+                for (int k = 0; k < 2; k++) {
+                    int idx = i * 2 + k;
+                    int bit = idx * src_bits;
+                    uint64_t e = (c->v[rn][bit >> 6] >> (bit & 63)) &
+                                 src_mask;
+                    if (!uns && (e & src_sign))
+                        e |= ~src_mask;      /* sign-extend */
+                    sum += e;
+                }
+                /* destination element i is dst_bytes wide and never
+                 * straddles a 64-bit half (dst_bytes <= 8) */
+                int dbit = i * dst_bytes * 8;
+                int dhalf = dbit >> 6;
+                int dshift = dbit & 63;
+                uint64_t old = ((dhalf ? c->v[rd][1] : c->v[rd][0]) >>
+                                dshift) & dst_mask;
+                uint64_t val = accum ? (old + (sum & dst_mask)) & dst_mask
+                                     : sum & dst_mask;
+                if (dhalf) c->v[rd][1] = (c->v[rd][1] &
+                                          ~(dst_mask << dshift)) |
+                                         (val << dshift);
+                else       c->v[rd][0] = (c->v[rd][0] &
+                                          ~(dst_mask << dshift)) |
+                                         (val << dshift);
+            }
             return;
         }
     }
@@ -1897,6 +1982,65 @@ static void execute(cpu_t *c, uint32_t insn, uint64_t pc)
         }
     }
 
+    /* ---------- ASIMD compare with zero (immediate) ---------- */
+    /* CMEQ/CMGE/CMGT/CMLE/CMLT (immediate).  Encoding:
+     *   0 Q U 01110 size 100000 opc(6) Vn Vd
+     * There is no immediate field: the assembler only accepts #0, so
+     * every element is compared against zero (signed for the
+     * relational ops, per the architecture). */
+    {
+        uint32_t fixed = insn & 0x9F3F0000U;
+        if (fixed == 0x0E200000U) {
+            uint32_t opc = (insn >> 10) & 0x3F;
+            int U = (insn >> 29) & 1;
+            int kind = -1;      /* 0=eq,1=gt,2=ge,3=lt,4=le */
+            if (opc == 0x22) kind = U ? 2 : 1;   /* CMGT / CMGE */
+            else if (opc == 0x26) kind = U ? 4 : 0; /* CMEQ / CMLE */
+            else if (opc == 0x2A && !U) kind = 3;   /* CMLT */
+            if (kind >= 0) {
+                int size = (insn >> 22) & 3;
+                int width = 1 << size;             /* bytes per element */
+                int count = (((insn >> 30) & 1) ? 16 : 8) >> size;
+                int rn = (insn >> 5) & 0x1f;
+                int rd = insn & 0x1f;
+                uint64_t element_mask = size == 3 ? ~0ULL :
+                                        ((1ULL << (width * 8)) - 1);
+                uint64_t sign_bit = 1ULL << (width * 8 - 1);
+                uint64_t r0 = 0, r1 = 0;
+                for (int i = 0; i < count; i++) {
+                    int bit = i * width * 8;
+                    int half = bit >> 6;
+                    int shift = bit & 63;
+                    uint64_t a = (half ? c->v[rn][1] : c->v[rn][0]) >> shift;
+                    a &= element_mask;
+                    /* sign-extend for relational compares */
+                    int64_t sa;
+                    if (width < 8) {
+                        sa = (a & sign_bit) ? (int64_t)(a | ~element_mask)
+                                            : (int64_t)a;
+                    } else {
+                        sa = (int64_t)a;
+                    }
+                    int take;
+                    switch (kind) {
+                    case 0: take = (a == 0); break;
+                    case 1: take = (sa > 0); break;
+                    case 2: take = (sa >= 0); break;
+                    case 3: take = (sa < 0); break;
+                    default: take = (sa <= 0); break;
+                    }
+                    if (take) {
+                        if (half) r1 |= element_mask << shift;
+                        else      r0 |= element_mask << shift;
+                    }
+                }
+                c->v[rd][0] = r0;
+                c->v[rd][1] = r1;
+                return;
+            }
+        }
+    }
+
     /* ---------- ASIMD across-lane byte min/max ---------- */
     {
         uint32_t fixed = insn & ~(0x000003e0U | 0x1fU);
@@ -1955,8 +2099,10 @@ static void execute(cpu_t *c, uint32_t insn, uint64_t pc)
     {
         uint32_t fixed = insn & ~(0x001f0000U | 0x000003e0U | 0x1fU |
                                   0x40000000U);
-        if (fixed == 0x2ea01c00U || fixed == 0x2ee01c00U) {
+        if (fixed == 0x2ea01c00U || fixed == 0x2ee01c00U ||
+            fixed == 0x2e601c00U) {
             int is_bif = (fixed == 0x2ee01c00U);
+            int is_bsl = (fixed == 0x2e601c00U);
             int q = (insn >> 30) & 1;
             int rm = (insn >> 16) & 0x1f;
             int rn = (insn >> 5) & 0x1f;
@@ -1964,7 +2110,11 @@ static void execute(cpu_t *c, uint32_t insn, uint64_t pc)
             uint64_t old0 = c->v[rd][0], old1 = c->v[rd][1];
             uint64_t n0 = c->v[rn][0], n1 = c->v[rn][1];
             uint64_t m0 = c->v[rm][0], m1 = c->v[rm][1];
-            if (is_bif) {
+            if (is_bsl) {
+                /* mask is the destination's old value */
+                c->v[rd][0] = (n0 & old0) | (m0 & ~old0);
+                c->v[rd][1] = q ? ((n1 & old1) | (m1 & ~old1)) : 0;
+            } else if (is_bif) {
                 c->v[rd][0] = (old0 & m0) | (n0 & ~m0);
                 c->v[rd][1] = q ? ((old1 & m1) | (n1 & ~m1)) : 0;
             } else {

@@ -1,0 +1,7 @@
+*.o
+op2emu
+run*.stdout
+run*.stderr
+run.log
+panic-log.txt
+ramoops-ring.txt

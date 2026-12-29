@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 #include "cpu.h"
 #include "mem.h"
 #include "mmu.h"
@@ -27,6 +28,13 @@ uint64_t g_current_pc = 0;          /* for MMIO logging in mem.c */
 uint64_t shift_reg(uint64_t v, int type, int amount, int width, uint64_t *carry);
 uint64_t extend_reg(uint64_t v, int option, int width);
 int      ctz64(uint64_t v);
+static uint64_t fp_raw(cpu_t *c, int r, int t);
+static double   fp_val(cpu_t *c, int r, int t);
+static void     fp_store(cpu_t *c, int r, int t, double v);
+static uint64_t fp_imm_bits(uint32_t imm8, int t);
+static uint64_t fp_to_int(double v, int rmode, int unsign, int is64);
+static void     fp_set_nzcv(cpu_t *c, int n, int z, int cc, int v);
+static void     fp_compare(cpu_t *c, double a, double b);
 static void do_load_store(cpu_t *c, uint32_t insn, uint64_t pc);
 static void do_pair(cpu_t *c, uint32_t insn, uint64_t pc);
 static void do_exclusive(cpu_t *c, uint32_t insn, uint64_t pc);
@@ -212,9 +220,12 @@ void cpu_take_sync(cpu_t *c, uint32_t ec, uint32_t iss, uint64_t far, uint64_t e
     int old_sp = c->sp_sel;
     c->elr_el1 = elr;
     c->spsr_el1 = pstate_value(c);
-    c->esr_el1 = ((uint64_t)ec << 26) | (iss & 0x1FFFFFFULL);
+    /* ESR_EL1.IL (bit 25) is set for AArch64 exceptions; XNU's
+     * ESR_INSTR_IS_2BYTES panics when it is clear. */
+    c->esr_el1 = (1ULL << 25) | ((uint64_t)ec << 26) | (iss & 0x1FFFFFFULL);
     c->far_el1 = far;
     c->daif |= 0x3C0ULL;            /* mask D,A,I,F */
+    c->ex_valid = 0;                /* exception entry clears monitor */
     /* SPSel is preserved on exception entry; the vector offset above
      * already encodes the pre-exception SP selection. */
     c->pc = c->vbar_el1 + (old_sp ? 0x200 : 0x000);
@@ -238,6 +249,7 @@ void cpu_take_irq(cpu_t *c)
     c->spsr_el1 = pstate_value(c);
     c->esr_el1 = 0;
     c->daif |= 0x80ULL;             /* mask I */
+    c->ex_valid = 0;                /* exception entry clears monitor */
     /* SPSel preserved, as on real exception entry. */
     c->pc = c->vbar_el1 + (old_sp ? 0x280 : 0x080);
 }
@@ -274,7 +286,8 @@ uint64_t cpu_ld_va(cpu_t *c, uint64_t va, int size, int *fault)
     int level;
     if (translate_or_identity(c, va, &pa, &level) != 0) {
         *fault = 1;
-        cpu_take_sync(c, 0x25, 0, va, c->pc - 4);   /* data abort, read */
+        int fsc = (level >= 0 && level <= 3) ? 4 + level : 4;
+        cpu_take_sync(c, 0x25, fsc, va, c->pc - 4); /* data abort, read */
         return 0;
     }
     *fault = 0;
@@ -294,10 +307,16 @@ void cpu_st_va(cpu_t *c, uint64_t va, int size, uint64_t val, int *fault)
     int level;
     if (translate_or_identity(c, va, &pa, &level) != 0) {
         *fault = 1;
-        cpu_take_sync(c, 0x25, (1u << 6), va, c->pc - 4); /* WnR=1 */
+        int fsc = (level >= 0 && level <= 3) ? 4 + level : 4;
+        cpu_take_sync(c, 0x25, fsc | (1u << 6), va, c->pc - 4); /* WnR=1 */
         return;
     }
     *fault = 0;
+    if (va == 0xfffffff007e12e08ULL) {              /* &sk_sys_obj debug */
+        fprintf(stderr, "[syssobj] insn=%llu pc=%llx size=%d val=%llx\n",
+                (unsigned long long)c->insns, (unsigned long long)g_current_pc,
+                size, (unsigned long long)val);
+    }
     if (va >= 0xfffffff007bb45f8ULL && va < 0xfffffff007bb4638ULL &&
         c->insns > 345900000ULL) {
         static int vstore_count = 0;
@@ -324,6 +343,11 @@ void cpu_st_va(cpu_t *c, uint64_t va, int size, uint64_t val, int *fault)
         }
     }
     mem_write(pa, size, val);
+    if (pa == 0x114dca30ULL) {              /* PTE slot for wild VA */
+        fprintf(stderr, "[pteslot] insn=%llu pc=%llx size=%d val=%llx\n",
+                (unsigned long long)c->insns, (unsigned long long)g_current_pc,
+                size, (unsigned long long)val);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -368,6 +392,9 @@ void cpu_st_va(cpu_t *c, uint64_t va, int size, uint64_t val, int *fault)
 #define K_CNTV_TVAL 0xd51be300u   /* (3,3,14,3,0) */
 #define K_PAR     0xd5187400u
 #define K_CTR     0xd51b0020u
+#define K_CCSIDR  0xd5190000u
+#define K_CLIDR   0xd5190020u
+#define K_CSSELR  0xd51a0000u
 
 /* MRS-form (bit21 set) keys for the timer module */
 #define M_CNTFRQ   0xd53be000u
@@ -422,6 +449,21 @@ static uint64_t sysreg_read(cpu_t *c, uint32_t key)
     case K_DCZID:   return 4;             /* 64-byte ZVA block */
     case K_CTR:     return 0x8444c004ULL;
     case K_PAR:     return c->par_el1;
+    case K_CLIDR:   return 0x12000024ULL; /* L1+L2 WB, PoU/PoC = L2 */
+    case K_CCSIDR: {
+        /* selection lives in the generic store written by MSR CSSELR_EL1 */
+        struct sysreg_ent *sel = sysreg_find(c, K_CSSELR, 0);
+        uint32_t csselr = sel ? (uint32_t)sel->val : 0;
+        uint32_t level = (csselr >> 1) & 7;      /* 0=L1 1=L2 2=L3 */
+        /* Kryo-like geometry: 64B lines.
+         * L1: 32KB, 4-way, 128 sets, WB -> c_linesz=64
+         * L2: 2MB,  16-way, 2048 sets, WB                  */
+        if (level == 0)
+            return 0x400FE01AULL;   /* WB, NumSets=127, Assoc=3, LineSize=2 */
+        if (level == 1)
+            return 0x40FFE07AULL;   /* WB, NumSets=2047, Assoc=15, LineSize=2 */
+        return 0;
+    }
     case K_CNTFRQ:  return TIMER_FREQ;
     case K_CNTPCT:
     case K_CNTVCT:  return timer_count();
@@ -614,6 +656,7 @@ static void execute(cpu_t *c, uint32_t insn, uint64_t pc)
     if (insn == 0xD69F03E0) {                           /* ERET */
         c->nzcv = c->spsr_el1 & 0xF0000000ULL;
         c->daif = c->spsr_el1 & 0x3C0ULL;
+        c->ex_valid = 0;                /* exception return clears monitor */
         /* SPSel is not part of SPSR and is unchanged by ERET. */
         c->pc = c->elr_el1;
         return;
@@ -688,7 +731,8 @@ static void execute(cpu_t *c, uint32_t insn, uint64_t pc)
         uint64_t pa;
         int level;
         if (translate_or_identity(c, va, &pa, &level) != 0) {
-            cpu_take_sync(c, 0x25, 0, va, pc);
+            int fsc = (level >= 0 && level <= 3) ? 4 + level : 4;
+            cpu_take_sync(c, 0x25, fsc | (1u << 6), va, pc);
             return;
         }
         uint64_t base = pa & ~63ULL;                    /* DCZID_EL0 = 4 */
@@ -1538,7 +1582,7 @@ static void execute(cpu_t *c, uint32_t insn, uint64_t pc)
         else if (op == 2) { nreg = 4; single = 1; }
         else if (op == 6) { nreg = 3; single = 1; }
         else if (op == 10) { nreg = 2; single = 1; }
-        else if (op == 7 || op == 14) { nreg = 1; single = 1; }
+        else if (op == 7) { nreg = 1; single = 1; }
         else nreg = 0;
         if (nreg) {
             int load = (insn >> 22) & 1;
@@ -2125,6 +2169,52 @@ static void execute(cpu_t *c, uint32_t insn, uint64_t pc)
         }
     }
 
+    /* ---------- ASIMD ORR/BIC (vector, immediate) ---------- */
+    /* Modified-immediate logical group: bit31=0, bits[28:24]=01111,
+     * bits[23:19]=0, bit12=1, bits[11:10]=01.  bit29 selects ORR(0)
+     * or BIC(1); cmode=bits[15:12] picks element size and LSL shift:
+     *   cmode 0xx1 -> 32-bit lanes, shift = cmode<2:1>*8
+     *   cmode 10x1 -> 16-bit lanes, shift = cmode<1>*8            */
+    {
+        if ((insn & 0x9ff81c00U) == 0x0f001400U) {
+            int cmode = (insn >> 12) & 0xf;
+            int is_bic = (insn >> 29) & 1;
+            int q = (insn >> 30) & 1;
+            int rd = insn & 0x1f;
+            uint32_t imm8 = ((insn >> 16) & 7) << 5 | ((insn >> 5) & 0x1f);
+            int esize, shift;
+            uint64_t lane;
+            if ((cmode & 0x9) == 0x1) {
+                esize = 32;
+                shift = ((cmode >> 1) & 3) * 8;
+                lane = ((uint64_t)imm8 << shift) & 0xffffffffULL;
+            } else if ((cmode & 0xd) == 0x9) {
+                esize = 16;
+                shift = ((cmode >> 1) & 1) * 8;
+                lane = ((uint64_t)imm8 << shift) & 0xffffULL;
+            } else {
+                unknown_insn(c, insn, pc, "bad ORR/BIC vector immediate cmode");
+                return;
+            }
+            int nlanes = (q ? 128 : 64) / esize;
+            int per_half = 64 / esize;
+            uint64_t mask = esize == 32 ? 0xffffffffULL : 0xffffULL;
+            uint64_t r0 = c->v[rd][0], r1 = q ? c->v[rd][1] : 0;
+            for (int i = 0; i < nlanes; i++) {
+                int half = i / per_half;
+                int sh = (i % per_half) * esize;
+                uint64_t *src = half ? &r1 : &r0;
+                uint64_t e = (*src >> sh) & mask;
+                e = is_bic ? (e & ~lane) : (e | lane);
+                e &= mask;
+                *src = (*src & ~(mask << sh)) | (e << sh);
+            }
+            c->v[rd][0] = r0;
+            c->v[rd][1] = r1;
+            return;
+        }
+    }
+
     /* ---------- ASIMD MOVI (modified immediate) ---------- */
     /* imm8 occupies instruction bits [9:5] and [18:16]; Rd is [4:0].
      * For half/word vectors bits 14:13 encode the left shift. */
@@ -2164,16 +2254,16 @@ static void execute(cpu_t *c, uint32_t insn, uint64_t pc)
                 c->v[rd][1] = q ? pattern : 0;
                 return;
             }
-            if (imm8 == 0) {
-                c->v[rd][0] = c->v[rd][1] = 0;
-                return;
+            /* cmode=1110: each imm8 bit enables one 0xff byte
+             * (assembler-verified against movi d*, #imm forms). */
+            {
+                uint64_t pattern = 0;
+                for (int b = 0; b < 8; b++)
+                    if (imm8 & (1U << b))
+                        pattern |= 0xffULL << (b * 8);
+                c->v[rd][0] = pattern;
+                c->v[rd][1] = q ? pattern : 0;
             }
-            if (imm8 == 0xff) {
-                c->v[rd][0] = ~0ULL;
-                c->v[rd][1] = q ? ~0ULL : 0;
-                return;
-            }
-            unknown_insn(c, insn, pc, "unsupported MOVI element immediate");
             return;
         }
     }
@@ -2299,6 +2389,157 @@ static void execute(cpu_t *c, uint32_t insn, uint64_t pc)
         return;
     }
 
+    /* ---------- scalar floating-point ---------- */
+    /* All scalar FP lives under bits[28:24]=11110 with bit30=0
+     * (vector forms use 0x0e/0x4e/0x2e/0x6e tops). */
+    if (((insn >> 24) & 0x1f) == 0x1e && ((insn >> 30) & 1) == 0) {
+        int ftype = (insn >> 22) & 3;
+        int f_bad = (ftype == 2);
+
+        /* FP data-processing (2 source): bits[11:10]=10, bit21=1 */
+        if (!f_bad && (insn & 0x1f200c00U) == 0x1e200800U) {
+            int opc = (insn >> 12) & 0xf;
+            int rm = (insn >> 16) & 0x1f, rn = (insn >> 5) & 0x1f;
+            int rd = insn & 0x1f;
+            double a = fp_val(c, rn, ftype), b = fp_val(c, rm, ftype), r;
+            switch (opc) {
+            case 0:  r = a * b; break;                    /* FMUL */
+            case 1:  r = a / b; break;                    /* FDIV */
+            case 2:  r = a + b; break;                    /* FADD */
+            case 3:  r = a - b; break;                    /* FSUB */
+            case 4:  r = (isnan(a) || isnan(b)) ? NAN : fmax(a, b); break;
+            case 5:  r = (isnan(a) || isnan(b)) ? NAN : fmin(a, b); break;
+            case 6:  r = fmax(a, b); break;               /* FMAXNM: numeric wins */
+            case 7:  r = fmin(a, b); break;               /* FMINNM */
+            case 8:  r = -(a * b); break;                 /* FNMUL */
+            default: unknown_insn(c, insn, pc, "bad FP 2-source opcode"); return;
+            }
+            fp_store(c, rd, ftype, r);
+            return;
+        }
+
+        /* FP conditional select: bits[11:10]=11, bit21=1 */
+        if (!f_bad && (insn & 0x1f200c00U) == 0x1e200c00U) {
+            int cond = (insn >> 12) & 0xf;
+            int rm = (insn >> 16) & 0x1f, rn = (insn >> 5) & 0x1f;
+            int rd = insn & 0x1f;
+            uint64_t raw = cpu_cond_holds(c, cond) ? fp_raw(c, rn, ftype)
+                                                   : fp_raw(c, rm, ftype);
+            c->v[rd][0] = raw;
+            c->v[rd][1] = 0;
+            return;
+        }
+
+        /* FP compare: bits[11:10]=00 -> FCMP(=2 at [15:12]); =01 -> FCCMP */
+        if (!f_bad && (insn & 0x1f200c00U) == 0x1e200000U &&
+            ((insn >> 12) & 0xf) == 2) {
+            int rn = (insn >> 5) & 0x1f;
+            int zero = (insn & 0x1f) == 8;    /* #0.0 form sets Rd field */
+            int rm = (insn >> 16) & 0x1f;
+            double a = fp_val(c, rn, ftype);
+            double b = zero ? 0.0 : fp_val(c, rm, ftype);
+            int cmpe = (insn >> 4) & 1;
+            if (cmpe && !(isnan(a) || isnan(b))) {
+                /* FCMPE raises invalid on SNaN; we have no exceptions */
+            }
+            fp_compare(c, a, b);
+            return;
+        }
+        if (!f_bad && (insn & 0x1f200c00U) == 0x1e200400U) {
+            int cond = (insn >> 12) & 0xf;
+            int cmpe = (insn >> 4) & 1;
+            uint32_t nzcv = insn & 0xf;
+            int rn = (insn >> 5) & 0x1f;
+            int rm = (insn >> 16) & 0x1f;
+            double a = fp_val(c, rn, ftype);
+            double b = fp_val(c, rm, ftype);
+            if (cpu_cond_holds(c, cond)) fp_compare(c, a, b);
+            else fp_set_nzcv(c, (nzcv >> 3) & 1, (nzcv >> 2) & 1,
+                             (nzcv >> 1) & 1, nzcv & 1);
+            (void)cmpe;
+            return;
+        }
+
+        /* FP 1-source: bits[14:10]=10000, bit21=1 */
+        if (!f_bad && (insn & 0x1f207c00U) == 0x1e204000U) {
+            int opc = (insn >> 15) & 0x3f;
+            int rn = (insn >> 5) & 0x1f, rd = insn & 0x1f;
+            double a = fp_val(c, rn, ftype);
+            int dst;
+            switch (opc) {
+            case 0:  fp_store(c, rd, ftype, a); return;      /* FMOV reg */
+            case 1:  fp_store(c, rd, ftype, fabs(a)); return;/* FABS */
+            case 2:  fp_store(c, rd, ftype, -a); return;     /* FNEG */
+            case 3:  fp_store(c, rd, ftype, sqrt(a)); return;/* FSQRT */
+            case 4:  dst = 0; break;                         /* FCVT -> single */
+            case 5:  dst = 1; break;                         /* FCVT -> double */
+            case 7:  dst = 3; break;                         /* FCVT -> half */
+            case 8:  fp_store(c, rd, ftype, rint(a)); return;       /* FRINTN */
+            case 9:  fp_store(c, rd, ftype, ceil(a)); return;       /* FRINTP */
+            case 10: fp_store(c, rd, ftype, floor(a)); return;      /* FRINTM */
+            case 11: fp_store(c, rd, ftype, trunc(a)); return;      /* FRINTZ */
+            case 12: fp_store(c, rd, ftype, round(a)); return;      /* FRINTA */
+            default: unknown_insn(c, insn, pc, "bad FP 1-source opcode"); return;
+            }
+            fp_store(c, rd, dst, a);
+            return;
+        }
+
+        /* FP <-> integer / FMOV general: bit21=1, bits[15:10]=0 */
+        if (!f_bad && (insn & 0x1f20fc00U) == 0x1e200000U) {
+            int sf = (insn >> 31) & 1;
+            int rmode = (insn >> 19) & 3;
+            int opc = (insn >> 16) & 7;
+            int rn = (insn >> 5) & 0x1f, rd = insn & 0x1f;
+            if (opc == 2 || opc == 3) {          /* SCVTF / UCVTF */
+                uint64_t iv = cpu_get_reg(c, rn, 0);
+                double d;
+                if (opc == 2)
+                    d = sf ? (double)(int64_t)iv : (double)(int32_t)(uint32_t)iv;
+                else
+                    d = sf ? (double)iv : (double)(uint32_t)iv;
+                fp_store(c, rd, ftype, d);
+                return;
+            }
+            if (opc <= 1 || (opc >= 4 && opc <= 5)) {
+                /* FCVT[rm]S/U and FCVTAS/AU: float -> int */
+                int unsign = opc & 1;
+                int rm2 = rmode;
+                if (opc >= 4) rm2 = 4;            /* ties away */
+                uint64_t res = fp_to_int(fp_val(c, rn, ftype),
+                                         rm2, unsign, sf);
+                cpu_set_reg(c, rd, sf ? res : res & 0xffffffffULL, 0);
+                return;
+            }
+            if (opc == 6) {                       /* FMOV scalar -> general */
+                uint64_t v = fp_raw(c, rn, ftype);
+                cpu_set_reg(c, rd, sf ? v : v & 0xffffffffULL, 0);
+                return;
+            }
+            if (opc == 7) {                       /* FMOV general -> scalar */
+                uint64_t v = cpu_get_reg(c, rn, 0);
+                if (!sf) v &= 0xffffffffULL;
+                if (ftype == 0) v &= 0xffffffffULL;
+                else if (ftype == 3) v &= 0xffffULL;
+                c->v[rd][0] = v;
+                c->v[rd][1] = 0;
+                return;
+            }
+            unknown_insn(c, insn, pc, "bad FP convert opcode");
+            return;
+        }
+
+        /* FMOV scalar, immediate: imm8 at [20:13], bits[12:10]=100 */
+        if (!f_bad && (insn & 0xff201fe0U) == 0x1e201000U &&
+            ((insn >> 5) & 0x1f) == 0) {
+            uint32_t imm8 = (insn >> 13) & 0xff;
+            int rd = insn & 0x1f;
+            c->v[rd][0] = fp_imm_bits(imm8, ftype);
+            c->v[rd][1] = 0;
+            return;
+        }
+    }
+
     unknown_insn(c, insn, pc, "unrecognized opcode");
 }
 
@@ -2316,6 +2557,10 @@ static void do_load_store(cpu_t *c, uint32_t insn, uint64_t pc)
     int rt = insn & 0x1f;
     int rn = (insn >> 5) & 0x1f;
     int is_ldr, access;
+    /* PRFM (register/immediate forms): size=11, opc=10 — a hint with
+     * no architectural memory access; must never fault. */
+    if (!((insn >> 26) & 1) && size == 3 && opc == 2)
+        return;
     uint64_t addr;
     uint64_t writeback_addr = 0;
     int writeback = 0;
@@ -2426,7 +2671,7 @@ static void do_pair(cpu_t *c, uint32_t insn, uint64_t pc)
     int rn = (insn >> 5) & 0x1f;
 
     int access;
-    if (!V) access = (opc == 0) ? 4 : 8;
+    if (!V) access = (opc == 0 || opc == 1) ? 4 : 8;
     else access = (opc == 0) ? 4 : (opc == 1) ? 8 : 16;
 
     int64_t imm7 = sext((insn >> 15) & 0x7f, 7);
@@ -2453,6 +2698,9 @@ static void do_pair(cpu_t *c, uint32_t insn, uint64_t pc)
             if (access == 8) {
                 cpu_set_reg(c, rt, v1, 0);
                 cpu_set_reg(c, rt2, v2, 0);
+            } else if (opc == 1) {                  /* LDPSW: sign-extend */
+                cpu_set_reg(c, rt, (uint64_t)sext(v1 & 0xFFFFFFFFULL, 32), 0);
+                cpu_set_reg(c, rt2, (uint64_t)sext(v2 & 0xFFFFFFFFULL, 32), 0);
             } else {
                 cpu_set_reg(c, rt, v1 & 0xFFFFFFFFULL, 0);
                 cpu_set_reg(c, rt2, v2 & 0xFFFFFFFFULL, 0);
@@ -2638,6 +2886,129 @@ int ctz64(uint64_t v)
 }
 
 /* ------------------------------------------------------------------ */
+/* scalar floating-point helpers                                       */
+/* ------------------------------------------------------------------ */
+
+/* fp type: 0 = single (S), 1 = double (D), 3 = half (H) */
+static uint64_t fp_raw(cpu_t *c, int r, int t)
+{
+    if (t == 1) return c->v[r][0];
+    if (t == 0) return c->v[r][0] & 0xffffffffULL;
+    return c->v[r][0] & 0xffffULL;
+}
+
+static double fp_val(cpu_t *c, int r, int t)
+{
+    uint64_t raw = fp_raw(c, r, t);
+    if (t == 1) { double d; memcpy(&d, &raw, 8); return d; }
+    if (t == 0) { uint32_t u = (uint32_t)raw; float f; memcpy(&f, &u, 4); return (double)f; }
+    int s = (raw >> 15) & 1, e = (raw >> 10) & 0x1f, m = raw & 0x3ff;
+    double v;
+    if (e == 0)       v = ldexp((double)m, -24);
+    else if (e == 31) v = m ? NAN : INFINITY;
+    else              v = ldexp(1024.0 + m, e - 25);
+    return s ? -v : v;
+}
+
+static uint16_t f32_to_f16(uint32_t x)
+{
+    uint32_t sign = (x >> 16) & 0x8000;
+    int e = (int)((x >> 23) & 0xff) - 127 + 15;
+    uint32_t mant = x & 0x7fffff;
+    if (((x >> 23) & 0xff) == 0xff)
+        return (uint16_t)(sign | 0x7c00 | (mant ? 0x200 : 0));
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)sign;
+        mant |= 0x800000;
+        int sh = 14 - e;
+        uint32_t m = mant >> sh;
+        uint32_t rem = mant & ((1u << sh) - 1);
+        uint32_t half = 1u << (sh - 1);
+        if (rem > half || (rem == half && (m & 1))) m++;
+        return (uint16_t)(sign | m);
+    }
+    if (e >= 31) return (uint16_t)(sign | 0x7c00);
+    uint32_t m = mant >> 13;
+    uint32_t rem = mant & 0x1fff;
+    if (rem > 0x1000 || (rem == 0x1000 && (m & 1))) {
+        m++;
+        if (m == 0x400) { m = 0; if (++e >= 31) return (uint16_t)(sign | 0x7c00); }
+    }
+    return (uint16_t)(sign | ((uint32_t)e << 10) | m);
+}
+
+static void fp_store(cpu_t *c, int r, int t, double v)
+{
+    uint64_t raw;
+    if (t == 1) {
+        memcpy(&raw, &v, 8);
+    } else if (t == 0) {
+        float f = (float)v;
+        uint32_t u; memcpy(&u, &f, 4);
+        raw = u;
+    } else {
+        float f = (float)v;
+        uint32_t u; memcpy(&u, &f, 4);
+        raw = f32_to_f16(u);
+    }
+    c->v[r][0] = raw;
+    c->v[r][1] = 0;
+}
+
+/* VFPExpandImm: imm8 -> raw IEEE bits of precision t (0=S,1=D,3=H) */
+static uint64_t fp_imm_bits(uint32_t imm8, int t)
+{
+    int E = (t == 0) ? 8 : (t == 1) ? 11 : 5;
+    int F = ((t == 0) ? 32 : (t == 1) ? 64 : 16) - E - 1;
+    uint64_t sign = (imm8 >> 7) & 1, b6 = (imm8 >> 6) & 1;
+    uint64_t exp = (!b6) & 1;
+    for (int i = 0; i < E - 3; i++) exp = (exp << 1) | b6;
+    exp = (exp << 2) | ((imm8 >> 4) & 3);
+    uint64_t frac = imm8 & 0xf;
+    for (int i = 0; i < F - 4; i++) frac <<= 1;
+    uint64_t r = (sign << (E + F)) | (exp << F) | frac;
+    return (t == 0) ? (r & 0xffffffffULL) : (t == 1) ? r : (r & 0xffffULL);
+}
+
+/* float -> integer with rounding mode (0=N,1=P,2=M,3=Z,4=ties-away);
+ * saturates; NaN -> 0.  is64 selects 64- vs 32-bit range. */
+static uint64_t fp_to_int(double v, int rmode, int unsign, int is64)
+{
+    if (isnan(v)) return 0;
+    double r;
+    if (rmode == 0)      r = rint(v);          /* nearest, ties to even */
+    else if (rmode == 1) r = ceil(v);
+    else if (rmode == 2) r = floor(v);
+    else if (rmode == 4) r = round(v);         /* ties away from zero */
+    else                 r = trunc(v);
+    if (unsign) {
+        double hi = is64 ? 18446744073709551616.0 : 4294967296.0;
+        if (r <= 0) return 0;
+        if (r >= hi) return is64 ? ~0ULL : 0xffffffffULL;
+        return (uint64_t)r;
+    }
+    double lo = is64 ? -9223372036854775808.0 : -2147483648.0;
+    double hi = is64 ? 9223372036854775808.0 : 2147483648.0;
+    if (r <= lo) return is64 ? 0x8000000000000000ULL : 0x80000000ULL;
+    if (r >= hi) return is64 ? 0x7fffffffffffffffULL : 0x7fffffffULL;
+    return (uint64_t)(int64_t)r;
+}
+
+static void fp_set_nzcv(cpu_t *c, int n, int z, int cc, int v)
+{
+    c->nzcv = (c->nzcv & 0x0fffffffULL) |
+              ((uint64_t)((n << 3) | (z << 2) | (cc << 1) | v) << 28);
+}
+
+static void fp_compare(cpu_t *c, double a, double b)
+{
+    if (isnan(a) || isnan(b)) { fp_set_nzcv(c, 0, 0, 1, 1); return; }
+    if (a < b)      fp_set_nzcv(c, 1, 0, 0, 0);
+    else if (a > b) fp_set_nzcv(c, 0, 0, 1, 0);
+    else            fp_set_nzcv(c, 0, 1, 1, 0);
+}
+
+/* ------------------------------------------------------------------ */
 /* cpu_step                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -2679,8 +3050,7 @@ void cpu_step(cpu_t *c)
     int fault = 0, level = -1;
     uint32_t insn = cpu_fetch_va(c, pc, &fault, &level);
     if (fault) {
-        uint32_t iss = (level == 39) ? 1 : (level == 30) ? 2 :
-                       (level == 21) ? 3 : 4;
+        uint32_t iss = (level >= 0 && level <= 3) ? 4 + level : 4;
         cpu_take_sync(c, 0x21, iss, pc, pc);        /* instr abort, ELR=pc */
         return;
     }
@@ -2879,6 +3249,19 @@ void cpu_step(cpu_t *c)
                 for (int k = 0; k < 64; k++)
                     fprintf(stderr, "[panic-pc] %llx\\n",
                             (unsigned long long)c->pc_ring[(start + k) & 63]);
+                {
+                    uint64_t fp = c->x[29];
+                    for (int f = 0; f < 32 && (fp & 0xfffffff000000000ULL) == 0xfffffff000000000ULL; f++) {
+                        int bf = 0;
+                        uint64_t prev = cpu_ld_va(c, fp, 8, &bf);
+                        uint64_t lr = cpu_ld_va(c, fp + 8, 8, &bf);
+                        fprintf(stderr, "[panic-fp] %d fp=%llx lr=%llx fault=%d\n",
+                                f, (unsigned long long)fp,
+                                (unsigned long long)lr, bf);
+                        if (bf || prev <= fp) break;
+                        fp = prev;
+                    }
+                }
             }
         }
     }
@@ -2890,6 +3273,66 @@ void cpu_step(cpu_t *c)
                     (unsigned long long)c->x[0], (unsigned long long)c->x[1],
                     (unsigned long long)c->x[2], (unsigned long long)c->x[3],
                     (unsigned long long)c->x[30], (unsigned long long)cpu_get_sp(c));
+    }
+    /* in_cksum_mbuf_ref mbuf walk: keep a ring of recent (m, data)
+     * pairs and dump it if a non-canonical data pointer appears. */
+    if (pc == 0xfffffff0076ad2c8ULL) {
+        struct ck_ent { uint64_t m, data, mlen, next; };
+        static struct ck_ent ring[64];
+        static int ring_pos;
+        int fault = 0;
+        uint64_t next = 0, mlen = 0;
+        if ((c->x[20] >> 48) == 0xffffULL) {
+            next = cpu_ld_va(c, c->x[20], 8, &fault);
+            mlen = cpu_ld_va(c, c->x[20] + 24, 8, &fault) & 0xffffffffULL;
+        }
+        int64_t off = (int32_t)(c->x[21] & 0xffffffffU);
+        uint64_t data = c->x[0] + off;
+        ring[ring_pos].m = c->x[20];
+        ring[ring_pos].data = data;
+        ring[ring_pos].mlen = mlen;
+        ring[ring_pos].next = next;
+        ring_pos = (ring_pos + 1) & 63;
+        if ((data >> 48) != 0xffffULL) {
+            fprintf(stderr, "[ck-bad] insn=%llu m=%llx data=%llx mlen=%llx "
+                    "next=%llx off=%llx\n",
+                    (unsigned long long)c->insns, (unsigned long long)c->x[20],
+                    (unsigned long long)data, (unsigned long long)mlen,
+                    (unsigned long long)next, (unsigned long long)off);
+            for (int k = 0; k < 64; k++) {
+                int idx = (ring_pos + k) & 63;
+                fprintf(stderr, "[ck-ring] m=%llx data=%llx mlen=%llx next=%llx\n",
+                        (unsigned long long)ring[idx].m,
+                        (unsigned long long)ring[idx].data,
+                        (unsigned long long)ring[idx].mlen,
+                        (unsigned long long)ring[idx].next);
+            }
+            ring_pos = 0;
+        }
+    }
+    /* skmem pageable-buffer demand fault diagnosis:
+     * vm_fault call site + result for the gIOKitPageableFixed0 page. */
+    if (pc == 0xfffffff00748f148ULL &&
+        (c->x[1] >> 12) == 0xfffffff1a8d0bULL) {
+        fprintf(stderr, "[vmf-call] insn=%llu map=%llx addr=%llx type=%x wire=%llx\n",
+                (unsigned long long)c->insns, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1], (unsigned)c->x[2],
+                (unsigned long long)c->x[4]);
+    }
+    if (pc == 0xfffffff00748f14cULL &&
+        (c->x[27] >> 12) == 0xfffffff1a8d0bULL) {
+        fprintf(stderr, "[vmf-ret] insn=%llu result=%x addr=%llx type=%x\n",
+                (unsigned long long)c->insns, (unsigned)c->x[0],
+                (unsigned long long)c->x[27], (unsigned)c->x[2]);
+    }
+    /* pmap_enter attempts for the faulting page */
+    if (pc == 0xfffffff007469cccULL &&
+        (c->x[1] >> 12) == 0xfffffff1a8d0bULL) {
+        fprintf(stderr, "[pmap-enter] insn=%llu pmap=%llx va=%llx pn=%llx prot=%x ftype=%x flags=%x wired=%x\n",
+                (unsigned long long)c->insns, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+                (unsigned)c->x[3], (unsigned)c->x[4], (unsigned)c->x[5],
+                (unsigned)c->x[6]);
     }
     /* boot-progress milestones */
     if (pc == 0xfffffff00780724cULL || pc == 0xfffffff007c4d2b0ULL ||

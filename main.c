@@ -301,7 +301,7 @@ static void selftest(void)
         mem_ram_write(0x9200, 4, 0xd28000e0);   /* movz x0, #7 */
         mem_ram_write(0x9204, 4, 0xd69f03e0);   /* eret */
         cpu_step(&c);   /* svc */
-        CHECK(c.pc == 0x9200 && c.esr_el1 == ((0x15ULL << 26) | 0x100) &&
+        CHECK(c.pc == 0x9200 && c.esr_el1 == ((0x15ULL << 26) | 0x100 | (1ULL << 25)) &&
               c.elr_el1 == 0x8004, "svc exception entry");
         cpu_step(&c);   /* movz x0,#7 in vector */
         CHECK(c.x[0] == 7, "vector handler runs");

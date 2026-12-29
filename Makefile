@@ -5,7 +5,7 @@ OBJS    = main.o mem.o mmu.o cpu.o gic.o timer.o loader.o sdhci.o
 all: op2emu
 
 op2emu: $(OBJS)
-	$(CC) $(CFLAGS) -o $@ $(OBJS)
+	$(CC) $(CFLAGS) -o $@ $(OBJS) -lm
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@

@@ -23,6 +23,8 @@ static uint64_t block_mask(int s)
 int mmu_translate(uint64_t va, uint64_t ttbr0, uint64_t ttbr1, uint64_t tcr,
                   uint64_t *pa_out, int *level_out)
 {
+    int trace = g_mmu_trace ||
+        (va & ~0xfffULL) == 0xfffffff1a8d0b000ULL;
     uint32_t t0sz = tcr & 0x3f;
     uint32_t t1sz = (tcr >> 16) & 0x3f;
 
@@ -55,7 +57,7 @@ int mmu_translate(uint64_t va, uint64_t ttbr0, uint64_t ttbr1, uint64_t tcr,
         return -1;
 
     uint64_t table = ttbr & DESC_MASK;
-    if (g_mmu_trace)
+    if (trace)
         fprintf(stderr, "[mmu] va=0x%llx ttbr0=0x%llx ttbr1=0x%llx tcr=0x%llx "
                 "select=%s txsz=%u bits=%d root_s=%d\n",
                 (unsigned long long)va, (unsigned long long)ttbr0,
@@ -71,7 +73,7 @@ int mmu_translate(uint64_t va, uint64_t ttbr0, uint64_t ttbr1, uint64_t tcr,
         uint64_t index = (va >> s) & ((1ULL << n) - 1);
         uint64_t desc = mem_ram_read(table + index * 8, 8);
         uint32_t type = desc & DESC_TYPE;
-        if (g_mmu_trace)
+        if (trace)
             fprintf(stderr, "[mmu]   level_s=%d table=0x%llx index=0x%llx "
                     "desc_addr=0x%llx desc=0x%llx type=%u\n",
                     s, (unsigned long long)table, (unsigned long long)index,
@@ -104,6 +106,6 @@ int mmu_translate(uint64_t va, uint64_t ttbr0, uint64_t ttbr1, uint64_t tcr,
 
 fault:
     if (level_out)
-        *level_out = s;
+        *level_out = (39 - s) / 9;      /* architectural level 0..3 */
     return -1;
 }

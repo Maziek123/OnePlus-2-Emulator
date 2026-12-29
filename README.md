@@ -51,14 +51,14 @@ is not included in this repository.
 
 ## Status
 
-The kernel boots over a billion instructions deep with real output:
-DRBG (HMAC-DRBG/SHA-256) produces genuine digests, CPU 0 comes online,
+The kernel boots over two billion instructions deep with real output:
+DRBG (HMAC-DRBG/SHA-256) produces genuine digests, all CPUs come online,
 AMFI/Sandbox/Quarantine policies load, platform drivers probe, and
-execution reaches deep into `bsd_init`/vfs/network bring-up. An SDHCI
-eMMC device model (`sdhci.c`, MSM8994 SDCC registers + block-image
-backing via `--emmc-img`) is wired in for the custom `op2_emmc`
-`rd=emmcroot0` root-device path; work is ongoing on the remaining
-unimplemented instructions and device models needed for `mountroot`.
+execution passes `vm_init_before_launchd` into late driver/IOKit
+bring-up. An SDHCI eMMC device model (`sdhci.c`, MSM8994 SDCC registers
++ block-image backing via `--emmc-img`) is wired in for the custom
+`op2_emmc` `rd=emmcroot0` root-device path; work is ongoing on the
+remaining device models needed for `mountroot`.
 
 Notable bugs found and fixed along the way: `MOVN` width, `TST` flag
 handling, SPSel/DAIF immediates, `AT S1E*` returning real translations,
@@ -71,7 +71,11 @@ the stack pointer after the first timer IRQ and sent the guest to PC 0).
 Later SIMD gaps filled during bring-up: compare-with-zero immediates
 (CMEQ/CMGE/CMGT/CMLE/CMLT), `bsl`, scalar `addp`, single-structure
 `st1/ld1` multi-register forms, and the pairwise-long group
-(`sadalp/uadalp/saddlp/uaddlp`).
+(`sadalp/uadalp/saddlp/uaddlp`), scalar-FP converts (`scvtf/ucvtf/fcvt`),
+AdvSIMD ORR/BIC vector-immediate and `movi d*` byte-mask forms, and
+cache-ID sysregs `CLIDR/CCSIDR/CSSELR` (Kryo 64-byte lines — the missing
+CCSIDR had made the kernel compute 16-byte lines, which broke
+per-CPU page-queue alignment and panicked in `vm_init_before_launchd`).
 
 stderr carries `[bracketed]` diagnostic traces from PC-gated watches
 used during bring-up; they are harmless and can be ignored (or removed).
